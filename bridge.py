@@ -7,6 +7,9 @@ syslog <udid>      prints the phone log: one JSON line per entry
 sockets <udid> <port>
                    prints {"ready": true}, then one line for each new connection from the phone to this port:
                    {"ip": …, "port": …, "proc": process name}. Developer Mode is not required
+route <udid> <seconds>
+                   watches for a few seconds where the phone opens connections over Wi-Fi,
+                   prints {"ready": true}, then {"targets": [{"ip", "port", "count"}, …]}
 launch <udid> <bundle> [arguments…]
                    relaunches the app with launch arguments, prints {"ok": true, "pid": …}
 screenshot <udid>  prints {"ok": true, "png": base64}
@@ -25,6 +28,7 @@ crash <udid> <path>
 profile <udid> <path>
                    sends a configuration profile to the iPhone, prints {"ok": true}. The phone shows it in
                    Settings as "Profile Downloaded": the person installs it there, nothing is installed silently
+profiles <udid>    prints {"ok": true, "profiles": [{"id", "uuid"}, …]}: configuration profiles installed on the iPhone
 location <udid>    prints {"ready": true}, then answers {"ok": true} to each "latitude longitude" line.
                    When the input stream closes, the real location is restored
 """
@@ -39,7 +43,7 @@ import json
 import struct
 import logging
 import sys
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from typing import Any
 
 from pymobiledevice3 import exceptions as ex
@@ -89,13 +93,14 @@ def explain(e: BaseException) -> str | None:
 async def show_list() -> None:
     out = []
     for udid in {d.serial for d in await list_devices() if d.is_usb}:
-        name = "iPhone"
+        name, version = "iPhone", ""
         try:
             async with await create_using_usbmux(serial=udid, autopair=False) as phone:
                 name = str(phone.all_values.get("DeviceName") or name)
+                version = str(phone.all_values.get("ProductVersion") or "")
         except Exception:  # does not trust the computer yet: show it anyway, to explain when it is selected
             pass
-        out.append({"udid": udid, "name": name})
+        out.append({"udid": udid, "name": name, "os": f"iOS {version}" if version else ""})
     print(json.dumps(out))
 
 
@@ -309,6 +314,13 @@ async def profile(udid: str, path: str) -> None:
     say(ok=True)
 
 
+async def profiles(udid: str) -> None:
+    async with await create_using_usbmux(serial=udid, pair_timeout=60) as phone:
+        async with MobileConfigService(lockdown=phone) as mc:
+            found = (await mc.get_profile_list()).get("ProfileMetadata") or {}
+    say(ok=True, profiles=[{"id": str(i), "uuid": str(p.get("PayloadUUID") or "")} for i, p in found.items()])
+
+
 LEVELS = {SyslogLogLevel.DEBUG: "D", SyslogLogLevel.INFO: "I", SyslogLogLevel.NOTICE: "N",
           SyslogLogLevel.USER_ACTION: "N", SyslogLogLevel.ERROR: "E", SyslogLogLevel.FAULT: "F"}
 
@@ -349,6 +361,47 @@ def phone_side(data: bytes, port: int) -> tuple[str, int, bool] | None:
     return None
 
 
+def syn_target(data: bytes) -> tuple[str, int] | None:
+    """Where a packet that opens a TCP connection goes: (address, port). The frame starts with an Ethernet header."""
+    if len(data) < 54:
+        return None
+    kind, off = struct.unpack_from(">H", data, 12)[0], 14
+    if kind == 0x0800 and data[off + 9] == 6:
+        dst, tcp = ".".join(map(str, data[off + 16:off + 20])), off + (data[off] & 15) * 4
+    elif kind == 0x86DD and data[off + 6] == 6 and len(data) >= off + 54:
+        dst, tcp = str(ipaddress.IPv6Address(bytes(data[off + 24:off + 40]))), off + 40
+    else:
+        return None
+    if len(data) < tcp + 14:
+        return None
+    flags = data[tcp + 13]
+    if not flags & 0x02 or flags & 0x10:  # only SYN without ACK: the phone opens a connection
+        return None
+    return dst, struct.unpack_from(">H", data, tcp + 2)[0]
+
+
+async def route(udid: str, seconds: float) -> None:
+    """Where the phone opens connections over Wi-Fi for a few seconds: through a proxy, and whose, or straight out.
+    Prints {"targets": [{"ip", "port", "count"}, ...]}, most frequent first."""
+    hits: Counter[tuple[str, int]] = Counter()
+    async with await create_using_usbmux(serial=udid, pair_timeout=60) as phone:
+        say(ready=True)
+
+        async def collect() -> None:
+            async for p in PcapdService(lockdown=phone).watch():
+                # Wi-Fi only: the mobile network (pdp_ip) never uses the Wi-Fi proxy
+                if not str(p.interface_name).startswith("en"):
+                    continue
+                if hit := syn_target(bytes(p.data)):
+                    hits[hit] += 1
+
+        try:
+            await asyncio.wait_for(collect(), seconds)
+        except asyncio.TimeoutError:
+            pass
+    say(targets=[{"ip": ip, "port": port, "count": n} for (ip, port), n in hits.most_common(20)])
+
+
 async def sockets(udid: str, port: int) -> None:
     # Every packet carries the process name. Connections opened before we started are recognized by their next packet
     seen: OrderedDict[tuple[str, int], str] = OrderedDict()
@@ -382,6 +435,8 @@ def main() -> int:
             asyncio.run(apps(sys.argv[2]))
         elif len(sys.argv) == 3 and sys.argv[1] == "syslog":
             asyncio.run(syslog(sys.argv[2]))
+        elif len(sys.argv) == 4 and sys.argv[1] == "route":
+            asyncio.run(route(sys.argv[2], float(sys.argv[3])))
         elif len(sys.argv) == 4 and sys.argv[1] == "sockets":
             asyncio.run(sockets(sys.argv[2], int(sys.argv[3])))
         elif len(sys.argv) == 3 and sys.argv[1] == "condition":
@@ -402,6 +457,8 @@ def main() -> int:
             asyncio.run(launch(sys.argv[2], sys.argv[3], sys.argv[4:]))
         elif len(sys.argv) == 4 and sys.argv[1] == "profile":
             asyncio.run(profile(sys.argv[2], sys.argv[3]))
+        elif len(sys.argv) == 3 and sys.argv[1] == "profiles":
+            asyncio.run(profiles(sys.argv[2]))
         elif len(sys.argv) == 3 and sys.argv[1] == "location":
             asyncio.run(location(sys.argv[2]))
         else:
