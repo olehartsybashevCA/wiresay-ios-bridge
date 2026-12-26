@@ -10,3 +10,7 @@ uv run pyinstaller --noconfirm --clean --log-level ERROR --onedir --console --na
 # pytun_pmd3 carries wintun.dll, which pymobiledevice3 loads on Windows.
 # jedi and parso are IPython's optional code completion; the bridge never uses it.
 Copy-Item bridge.py, pyproject.toml, uv.lock, LICENSE "dist\ios-bridge\"
+# GPL: the exact versions of every library inside, and where their source code is
+$sources = uv run --quiet python sources.py
+if ($LASTEXITCODE -ne 0) { throw "sources.py failed" }
+[IO.File]::WriteAllLines((Join-Path $PWD "dist\ios-bridge\SOURCES.txt"), $sources)

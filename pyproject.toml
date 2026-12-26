@@ -1,7 +1,7 @@
 [project]
 name = "testtool-ios-bridge"
 version = "0.1.0"
-description = "Separate program that talks to an iPhone over the cable for Phonescope"
+description = "Separate program that talks to an iPhone over the cable for Wiresay"
 license = "GPL-3.0-or-later"
 requires-python = ">=3.12"
 dependencies = ["pymobiledevice3>=11.75,<12"]

@@ -42,7 +42,9 @@ import ipaddress
 import json
 import struct
 import logging
+import os
 import sys
+import threading
 from collections import Counter, OrderedDict
 from typing import Any
 
@@ -72,6 +74,9 @@ DEV_MODE = ("Включите на iPhone «Настройки → Конфид�
 
 # Output is JSON in plain ASCII: on Windows a pipe gets the ANSI code page, not UTF-8, and a phone named
 # "Anna’s iPhone" or a Cyrillic log line would otherwise come out unreadable or crash the bridge
+LOOK = 5  # Seconds between two looks whether the phone is still there
+
+
 def say(**data: Any) -> None:
     print(json.dumps(data), flush=True)
 
@@ -90,6 +95,27 @@ def explain(e: BaseException) -> str | None:
     return None
 
 
+class Lines:
+    """What the main program writes to us. Read in a thread that holds nothing up when we want to leave."""
+
+    def __init__(self) -> None:
+        self.queue: asyncio.Queue[str] = asyncio.Queue()
+        loop = asyncio.get_running_loop()
+
+        def read() -> None:
+            line = "-"
+            while line:
+                line = sys.stdin.readline()
+                with contextlib.suppress(RuntimeError):  # we are leaving already
+                    loop.call_soon_threadsafe(self.queue.put_nowait, line)
+
+        threading.Thread(target=read, daemon=True).start()
+
+    async def next(self) -> str:
+        """Empty once the main program has closed our input stream (or quit)."""
+        return await self.queue.get()
+
+
 async def show_list() -> None:
     out = []
     for udid in {d.serial for d in await list_devices() if d.is_usb}:
@@ -106,9 +132,9 @@ async def show_list() -> None:
 
 async def serve(simulation: Any) -> None:
     say(ready=True)
-    loop = asyncio.get_running_loop()
+    lines = Lines()
     try:
-        while line := await loop.run_in_executor(None, sys.stdin.readline):
+        while line := await lines.next():
             lat, lon = map(float, line.split()[:2])
             await simulation.set(lat, lon)
             say(ok=True)
@@ -189,8 +215,8 @@ async def screenshot(udid: str) -> None:
 
 async def stdin_closed() -> None:
     """Returns when the main program closes our input stream (or quits)."""
-    loop = asyncio.get_running_loop()
-    while await loop.run_in_executor(None, sys.stdin.readline):
+    lines = Lines()
+    while await lines.next():
         pass
 
 
@@ -207,9 +233,16 @@ async def condition(udid: str) -> None:
                      "description": str(p.get("description") or p.get("name") or p.get("identifier"))}
                     for g in groups for p in g.get("profiles", [])]
         say(ready=True, profiles=profiles, active=active_profile(groups))
-        loop = asyncio.get_running_loop()
+        lines = Lines()
         try:
-            while line := await loop.run_in_executor(None, sys.stdin.readline):
+            while True:
+                try:
+                    line = await asyncio.wait_for(lines.next(), LOOK)
+                except asyncio.TimeoutError:
+                    await inducer.list()  # without the cable this fails, and the main program hears of it
+                    continue
+                if not line:
+                    break
                 command, _, arg = line.strip().partition(" ")
                 try:
                     # The phone refuses a second condition on top of the first: switch the old one off
@@ -474,5 +507,12 @@ def main() -> int:
     return 0
 
 
+def run() -> None:
+    code = main()
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os._exit(code)  # a thread may still wait for input
+
+
 if __name__ == "__main__":
-    sys.exit(main())
+    run()
